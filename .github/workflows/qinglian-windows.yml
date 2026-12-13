@@ -1,0 +1,181 @@
+name: Qinglian Windows GUI and native verification
+on:
+  push:
+    branches: [codex/qinglian-routing-and-presence]
+    paths: ['qinglian/windows/**', 'qinglian/ubuntu/runtime.py', '.github/workflows/qinglian-windows.yml']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Verify real server paths and publish Windows installer and portable ZIP
+        type: boolean
+        default: false
+      artifacts_only:
+        description: Build verified installation packages as Actions artifacts without publishing a release
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: qinglian
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install pinned Go for PID-aware TUN
+        run: |
+          $archive = "$env:RUNNER_TEMP/go-sdk.zip"
+          Invoke-WebRequest https://go.dev/dl/go1.23.12.windows-amd64.zip -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '07c35866cdd864b81bb6f1cfbf25ac7f87ddc3a976ede1bf5112acbb12dfe6dc') { throw 'Go SDK hash mismatch' }
+          Expand-Archive $archive "$env:RUNNER_TEMP/go-sdk"
+          "$env:RUNNER_TEMP/go-sdk/go/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install fixed GUI and packaging tools
+        run: python -m pip install --disable-pip-version-check PySide6==6.8.3 pyinstaller==6.11.1 paramiko==3.5.1
+      - name: Prepare isolated bootstrap and pinned native resources
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/fixture-assets" | Out-Null
+          Copy-Item qinglian/app/src/test/resources/tls-ca.pem "$env:RUNNER_TEMP/fixture-assets/ca.pem"
+          '{"url":"https://203.0.113.1/api/v1/profile","clientToken":"public-ci-fixture-not-real","caAsset":"ca.pem"}' | Set-Content -Encoding utf8NoBOM "$env:RUNNER_TEMP/fixture-assets/profile.json"
+          python qinglian/windows/build.py --assets "$env:RUNNER_TEMP/fixture-assets" --output "$env:RUNNER_TEMP/fixture" --resources-only --fixture
+      - name: Real Windows socket owner, command line and reserved TUN PID routing
+        env:
+          QINGLIAN_BROWSER_NATIVE: '1'
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/browser-native" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/fixture/resources/wintun.dll" "$env:RUNNER_TEMP/browser-native/wintun.dll"
+          Push-Location qinglian/windows/browser_tun
+          go test -c -o "$env:RUNNER_TEMP/browser-native/browser-test.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          Push-Location "$env:RUNNER_TEMP/browser-native"
+          & ./browser-test.exe '-test.v' '-test.timeout=120s' '--proxy-pac-url=http://127.0.0.1:32100/11111111111111111111111111111111/browser.pac'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+      - name: Platform lifecycle, DPAPI and unchanged shared TLS behavior
+        run: |
+          python -m unittest discover -s qinglian/windows -p test_browser_proxy.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_browser_pac.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_app_launch.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_connection_checks.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_client.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python qinglian/windows/test_transport.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python qinglian/windows/test_probe.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_updater.py -v
+      - name: Actual Windows native five protocols and HY2 high performance
+        env:
+          QINGLIAN_TEST_LIB: ${{ runner.temp }}/fixture/resources
+        run: python qinglian/windows/test_native.py
+      - name: Real Qt GUI pages, themes and account consent
+        env:
+          QINGLIAN_SCREENSHOT: ${{ runner.temp }}/qinglian-windows.png
+        run: python qinglian/windows/test_gui.py
+      - name: Real Wintun in reserved IPv4/IPv6 prefixes, never runner global routes
+        run: |
+          New-Item -ItemType Junction -Path qinglian/windows/resources -Target "$env:RUNNER_TEMP/fixture/resources" | Out-Null
+          python qinglian/windows/test_tun.py
+      - name: Restore deployed bootstrap and public CA only
+        if: github.event_name == 'workflow_dispatch' && (inputs.release || inputs.artifacts_only)
+        env:
+          QINGLIAN_SSH_HOST: ${{ secrets.QINGLIAN_SSH_HOST }}
+          QINGLIAN_SSH_PORT: ${{ secrets.QINGLIAN_SSH_PORT }}
+          QINGLIAN_SSH_USER: ${{ secrets.QINGLIAN_SSH_USER }}
+          QINGLIAN_SSH_PASSWORD: ${{ secrets.QINGLIAN_SSH_PASSWORD }}
+        run: |
+          python qinglian/ubuntu/prepare_release_assets.py "$env:RUNNER_TEMP/production-assets"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python qinglian/windows/build.py --assets "$env:RUNNER_TEMP/production-assets" --output "$env:RUNNER_TEMP/production" --resources-only
+      - name: Real CDN and four metered guest paths (4 MiB, no deployment)
+        if: github.event_name == 'workflow_dispatch' && (inputs.release || inputs.artifacts_only)
+        env:
+          QINGLIAN_SSH_HOST: ${{ secrets.QINGLIAN_SSH_HOST }}
+          QINGLIAN_SSH_PORT: ${{ secrets.QINGLIAN_SSH_PORT }}
+          QINGLIAN_SSH_USER: ${{ secrets.QINGLIAN_SSH_USER }}
+          QINGLIAN_SSH_PASSWORD: ${{ secrets.QINGLIAN_SSH_PASSWORD }}
+        run: python qinglian/windows/live_smoke.py "$env:RUNNER_TEMP/production/resources"
+      - name: Build dedicated installer and portable release
+        if: github.event_name == 'workflow_dispatch' && (inputs.release || inputs.artifacts_only)
+        run: python qinglian/windows/build.py --assets "$env:RUNNER_TEMP/production-assets" --output "$env:RUNNER_TEMP/production"
+      - name: Verify packaged windowless GUI, proxy guardian and installation
+        if: github.event_name == 'workflow_dispatch' && (inputs.release || inputs.artifacts_only)
+        env:
+          QINGLIAN_TEST_APP: ${{ runner.temp }}/production/dist/Qinglian/Qinglian.exe
+          QINGLIAN_CI_WINDOWS: '1'
+        run: |
+          python -m unittest discover -s qinglian/windows -p test_browser_proxy.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_browser_pac.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_app_launch.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_connection_checks.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s qinglian/windows -p test_client.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = "$env:RUNNER_TEMP/production/dist/Qinglian/Qinglian.exe"
+          $screenshot = "$env:RUNNER_TEMP/qinglian-windows-packaged.png"
+          $p = Start-Process -FilePath $app -ArgumentList @('--smoke-test', $screenshot) -PassThru
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'Packaged GUI timeout' }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $screenshot)) { throw 'Packaged GUI failed' }
+          $launchResult = "$env:RUNNER_TEMP/packaged-launch.txt"
+          $p = Start-Process -FilePath $app -ArgumentList @('--launch-self-test', $launchResult) -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'Packaged registered app activation timeout' }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $launchResult)) { throw 'Packaged registered app activation failed' }
+          $browserResult = "$env:RUNNER_TEMP/packaged-browser.json"
+          $p = Start-Process -FilePath $app -ArgumentList @('--browser-self-test', $browserResult) -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'Packaged browser startup timeout' }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $browserResult)) { throw 'Packaged browser startup failed' }
+          $browserCheck = Get-Content $browserResult | ConvertFrom-Json
+          if (-not ($browserCheck.ok -and $browserCheck.realRegistrySwitchAndRestore -and $browserCheck.browserEngineBootAndControl -and $browserCheck.globalRoutesPreserved)) { throw 'Packaged browser verification incomplete' }
+          $tunResult = "$env:RUNNER_TEMP/packaged-tun.json"
+          $p = Start-Process -FilePath $app -ArgumentList @('--tun-self-test', $tunResult) -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'Packaged TUN helper timeout' }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $tunResult)) { throw 'Packaged TUN test failed' }
+          $tunCheck = Get-Content $tunResult | ConvertFrom-Json
+          if (-not ($tunCheck.ok -and $tunCheck.ipv4 -and $tunCheck.ipv6 -and $tunCheck.defaultRoutesPreserved)) { throw 'Packaged TUN verification incomplete' }
+          python qinglian/windows/test_update_packaged.py $app "$env:RUNNER_TEMP/production/Qinglian-1.0.0-preview11-windows-x64-portable.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = "$env:RUNNER_TEMP/production/Qinglian-1.0.0-preview11-windows-x64-setup.exe"
+          $install = "$env:RUNNER_TEMP/installed-qinglian"
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$install") -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$install/Qinglian.exe")) { throw 'Installer failed' }
+          $p = Start-Process -FilePath "$install/unins000.exe" -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$install/Qinglian.exe")) { throw 'Uninstall failed' }
+      - name: Publish only the verified Windows artifacts
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $delivery = "$env:RUNNER_TEMP/production"
+          gh release create qinglian-windows-v1.0.0-preview11 -R "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --title '轻连 Windows 1.0.0-preview11' --notes-file qinglian/windows/RELEASE_NOTES.md "$delivery/Qinglian-1.0.0-preview11-windows-x64-setup.exe" "$delivery/Qinglian-1.0.0-preview11-windows-x64-portable.zip" "$delivery/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: qinglian-windows-gui
+          path: ${{ runner.temp }}/qinglian-windows*.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch' && (inputs.release || inputs.artifacts_only)
+        with:
+          name: qinglian-windows-preview11-installers
+          path: |
+            ${{ runner.temp }}/production/Qinglian-*-windows-x64-setup.exe
+            ${{ runner.temp }}/production/Qinglian-*-windows-x64-portable.zip
+          if-no-files-found: error

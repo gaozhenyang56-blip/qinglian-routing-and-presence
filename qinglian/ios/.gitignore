@@ -1,0 +1,11 @@
+Frameworks/
+build/
+Resources/*.srs
+Resources/embedded.json
+Qinglian.xcodeproj/
+*.ipa
+*.p12
+*.mobileprovision
+__pycache__/
+*.pyc
+Resources/ThirdPartyNotices/
